@@ -47,6 +47,7 @@
 
     <div class="p-4" id="contenedor-vistas">
         <div id="vista-cursos" class="animate__animated animate__fadeIn">
+            <section id="materiales-seguros" class="card border-0 shadow-sm rounded-4 p-3 mb-4" hidden aria-live="polite"></section>
             <h6 class="fw-bold text-muted mb-3">MIS CURSOS ACTIVOS</h6>
             <div id="lista-cursos">
                 <div class="text-center py-5"><i class="fa-solid fa-spinner fa-spin fa-2x text-primary mb-3"></i><p>Buscando tus inscripciones...</p></div>
@@ -79,6 +80,43 @@
 <script>
     let miPerfil = null;
     let cursoActivoId = null;
+    let materialIds = new Set();
+    let materialGeneration = 0;
+    const materialUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    const materialEscape = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    function renderMateriales(rows) {
+        const box=document.getElementById('materiales-seguros');
+        box.replaceChildren();materialIds=new Set();box.hidden=false;
+        const title=document.createElement('h6');title.className='fw-bold text-dark';title.textContent='Materiales de mis cursos';box.append(title);
+        for(const item of rows){
+            if(!materialUuid.test(item.id))continue;
+            materialIds.add(item.id);
+            const row=document.createElement('div');row.className='border-top pt-3 mt-2';
+            const label=document.createElement('div');label.className='fw-bold';label.textContent=item.title||'Material';
+            const course=document.createElement('small');course.className='text-muted d-block';course.textContent=item.course||'';
+            const button=document.createElement('button');button.type='button';button.className='btn btn-outline-primary btn-sm mt-2';button.textContent='Abrir material seguro';
+            button.addEventListener('click',()=>void abrirMaterialSeguro(item.id,button));row.append(label,course,button);box.append(row);
+        }
+        if(!materialIds.size){const note=document.createElement('p');note.className='small text-muted mb-0';note.textContent='No tienes materiales autorizados disponibles.';box.append(note);}
+    }
+    async function abrirMaterialSeguro(taskId,button) {
+        if(!materialUuid.test(taskId)||!materialIds.has(taskId))return;
+        const generation=materialGeneration;
+        if(button)button.disabled=true;
+        try {
+            const {data,error}=await clienteSupa.functions.invoke('institute-material-read',{body:{task_id:taskId}});
+            if(generation!==materialGeneration||!materialIds.has(taskId))return;
+            if(error||data?.ok!==true||typeof data.signed_url!=='string')throw new Error('Material no disponible');
+            const link=new URL(data.signed_url);
+            if(link.origin!==new URL(supaURL).origin||!link.pathname.startsWith('/storage/v1/object/sign/public_files/')||!link.searchParams.has('token'))throw new Error('Enlace inválido');
+            const result=await Swal.fire({title:'Material disponible',text:'El enlace temporal vence en cinco minutos.',confirmButtonText:'Abrir ahora',showCancelButton:true,cancelButtonText:'Cancelar'});
+            if(result.isConfirmed&&generation===materialGeneration&&materialIds.has(taskId))window.open(link.href,'_blank','noopener,noreferrer');
+        } catch (_) { if(generation===materialGeneration)Swal.fire('Material no disponible','No fue posible autorizar la descarga. Intenta nuevamente o contacta al administrador.','warning'); }
+        finally {if(button)button.disabled=false;}
+    }
+    clienteSupa.auth.onAuthStateChange((event)=>{
+        if(event==='SIGNED_OUT'||event==='USER_UPDATED'){materialGeneration++;materialIds.clear();const box=document.getElementById('materiales-seguros');if(box){box.replaceChildren();box.hidden=true;}}
+    });
 
     window.onload = async () => {
         // 1. Obtener la sesión activa
@@ -89,15 +127,11 @@
             return;
         }
 
-        const user = session.user;
-        const userId = user.id; // <-- AQUÍ ESTÁ EL SECRETO: Usamos el ID infalible de Auth
-
-        // 2. Buscar al alumno en la tabla personas usando su auth_id
-        const { data: perfil, error } = await clienteSupa
-            .from('personas')
-            .select('*')
-            .eq('auth_id', userId) // <-- LA CORRECCIÓN CLAVE
-            .maybeSingle();
+        // Read only the verified member's minimal profile and authorized materials.
+        const generation=++materialGeneration;
+        const {data:result,error}=await clienteSupa.rpc('institute_member_materials_v1');
+        if(generation!==materialGeneration)return;
+        const perfil=result?.ok===true?result.profile:null;
 
         if (error) {
             console.error("Error de Supabase:", error);
@@ -122,9 +156,10 @@
         miPerfil = perfil;
         
         // Soportamos si en tu base de datos la columna se llama 'nombres' o 'nombre'
-        let nombreMostrar = perfil.nombres || perfil.nombre || session.user.email.split('@')[0];
+        let nombreMostrar = perfil.nombre || 'Miembro';
         document.getElementById('header-nombre').innerText = nombreMostrar;
         
+        renderMateriales(Array.isArray(result.materials)?result.materials:[]);
         cargarMisCursos();
     };
 
@@ -132,15 +167,16 @@
     // 2. CARGAR CURSOS DEL ESTUDIANTE
     // ==========================================================
     async function cargarMisCursos() {
-        const { data: inscripciones, error } = await clienteSupa.from('va_inscripciones').select('curso_id').eq('miembro_id', miPerfil.id);
+        const { data: inscripciones, error } = await clienteSupa.from('va_inscripciones').select('curso_id').eq('miembro_id', miPerfil.id).eq('estado','activo');
         
         if (error || !inscripciones || inscripciones.length === 0) {
-            document.getElementById('lista-cursos').innerHTML = `<div class="text-center p-5">No estás inscrito en ningún curso.</div>`;
+            document.getElementById('lista-cursos').textContent = materialIds.size ? 'Tus materiales autorizados están disponibles arriba. La vista completa del aula requiere compatibilidad adicional.' : (error?'No fue posible consultar tus cursos.':'No hay cursos visibles en esta vista.');
             return;
         }
 
         let cursosIds = inscripciones.map(i => i.curso_id);
-        const { data: cursos } = await clienteSupa.from('va_cursos').select('*').in('id', cursosIds);
+        const { data: cursos, error:courseError } = await clienteSupa.from('va_cursos').select('id,nombre').in('id', cursosIds).eq('estado','activo');
+        if(courseError||!cursos){document.getElementById('lista-cursos').textContent='No fue posible consultar los cursos.';return;}
 
         let html = cursos.map(c => {
             // Buscamos el nombre del profesor en varias columnas posibles
@@ -255,8 +291,8 @@
 
             let btnAccion = '';
             if (esExamen) btnAccion = `<button class="btn btn-danger btn-sm rounded-pill px-4 fw-bold shadow-sm w-100 mt-2" onclick="comenzarExamen('${t.id}')"><i class="fa-solid fa-play me-2"></i>Rendir Examen</button>`;
-            else if (t.archivo_url) btnAccion = `<a href="${t.archivo_url}" target="_blank" class="btn btn-outline-primary btn-sm rounded-pill px-4 fw-bold shadow-sm w-100 mt-2"><i class="fa-solid fa-file-pdf me-2"></i>Abrir Material</a>`;
-            else if (t.link_adjunto) btnAccion = `<a href="${t.link_adjunto}" target="_blank" class="btn btn-outline-info btn-sm rounded-pill px-4 fw-bold shadow-sm w-100 mt-2"><i class="fa-solid fa-link me-2"></i>Ver Enlace</a>`;
+            else if (t.archivo_url) btnAccion = materialUuid.test(t.id)&&materialIds.has(t.id) ? `<button type="button" data-material-task="${t.id}" class="btn btn-outline-primary btn-sm rounded-pill px-4 fw-bold shadow-sm w-100 mt-2">Abrir material seguro</button>` : '<p class="small text-muted mt-2">Archivo pendiente de autorización.</p>';
+            else if (typeof t.link_adjunto==='string' && /^https:\/\//i.test(t.link_adjunto)) btnAccion = `<a href="${materialEscape(t.link_adjunto)}" rel="noopener noreferrer" target="_blank" class="btn btn-outline-info btn-sm rounded-pill px-4 fw-bold shadow-sm w-100 mt-2"><i class="fa-solid fa-link me-2"></i>Ver Enlace</a>`;
 
             let fecha = t.fecha_entrega ? `<small class="text-danger fw-bold d-block mt-2"><i class="fa-regular fa-clock me-1"></i>Vence: ${new Date(t.fecha_entrega).toLocaleString()}</small>` : '';
 
@@ -265,14 +301,15 @@
                 <div class="card-body p-3">
                     <div class="d-flex align-items-center mb-2">
                         <div class="${color} text-white rounded-circle d-flex justify-content-center align-items-center me-3 shadow-sm" style="width: 40px; height: 40px;"><i class="fa-solid ${icon}"></i></div>
-                        <div><h6 class="fw-bold m-0">${t.titulo}</h6><span class="badge bg-light text-secondary border mt-1">${(esExamen?'Examen':t.tipo).toUpperCase()}</span></div>
+                        <div><h6 class="fw-bold m-0">${materialEscape(t.titulo)}</h6><span class="badge bg-light text-secondary border mt-1">${materialEscape(String(esExamen?'Examen':t.tipo||'').toUpperCase())}</span></div>
                     </div>
-                    <p class="small text-muted mb-0" style="white-space: pre-wrap;">${t.descripcion || ''}</p>
+                    <p class="small text-muted mb-0" style="white-space: pre-wrap;">${materialEscape(t.descripcion || '')}</p>
                     ${fecha} ${btnAccion}
                 </div>
             </div>`;
         });
         document.getElementById('tab-tareas').innerHTML = html;
+        document.getElementById('tab-tareas').querySelectorAll('button[data-material-task]').forEach(button=>button.addEventListener('click',()=>void abrirMaterialSeguro(button.dataset.materialTask,button)));
     }
 
     // ==========================================================
